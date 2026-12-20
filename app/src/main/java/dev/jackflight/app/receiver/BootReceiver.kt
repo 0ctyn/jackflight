@@ -22,19 +22,15 @@ class BootReceiver : BroadcastReceiver() {
         if (!prefs.automationEnabled) return
 
         val isDirectBoot = action == Intent.ACTION_LOCKED_BOOT_COMPLETED
-        val triggerNote = if (isDirectBoot) {
-            "Autostarted on boot (Direct Boot, before unlock)"
-        } else {
-            "Autostarted after $action"
-        }
-        prefs.lastActionMessage = triggerNote
+        prefs.recordEvent(
+            if (isDirectBoot) "Autostarted on boot (Direct Boot)"
+            else "Autostarted after $action"
+        )
 
-        // Start foreground service immediately even before first unlock
         HeadsetMonitorService.start(context, HeadsetMonitorService.ACTION_BOOT_AUTOSTART)
 
-        // Schedule WorkManager watchdog once credential-encrypted storage is unlocked
         if (!isDirectBoot) {
-            ServiceWatchdogWorker.schedule(context)
+            runCatching { ServiceWatchdogWorker.schedule(context) }
         }
     }
 }

@@ -30,7 +30,7 @@ class JackFlightTileService : TileService() {
             "Headphone triggers are disabled until turned back on."
         }
 
-        prefs.lastActionMessage = "$label (Quick Settings tile)"
+        prefs.recordEvent("$label (Quick Settings tile)")
         NotificationHelper.showEventNotification(this, label, message)
         Toast.makeText(applicationContext, label, Toast.LENGTH_SHORT).show()
 
@@ -62,10 +62,12 @@ class JackFlightTileService : TileService() {
 
     companion object {
         fun requestUpdate(context: Context) {
-            requestListeningState(
-                context,
-                ComponentName(context, JackFlightTileService::class.java)
-            )
+            runCatching {
+                requestListeningState(
+                    context,
+                    ComponentName(context, JackFlightTileService::class.java)
+                )
+            }
         }
     }
 }

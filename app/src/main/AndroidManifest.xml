@@ -6,17 +6,14 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Read current radio state without modifying directly -->
+    <!-- Read current Wi-Fi / Bluetooth state (no INTERNET permission anywhere) -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
-    <!-- Required on Android 11+ to check Shizuku & Xiaomi/HyperOS security intents -->
+    <!-- Required on Android 11+ to detect & launch Shizuku and Xiaomi/HyperOS settings -->
     <queries>
         <package android:name="moe.shizuku.manager" />
         <package android:name="com.miui.securitycenter" />
@@ -26,6 +23,8 @@
     <application
         android:name=".JackFlightApp"
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.JackFlight"
@@ -50,13 +49,13 @@
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
-        <!-- Persistent foreground monitor for wired headsets and device unlock -->
+        <!-- Persistent foreground monitor (specialUse avoids Android 14/15 connectedDevice SecurityException) -->
         <service
             android:name=".service.HeadsetMonitorService"
             android:directBootAware="true"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="specialUse|connectedDevice"
+            android:foregroundServiceType="specialUse"
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

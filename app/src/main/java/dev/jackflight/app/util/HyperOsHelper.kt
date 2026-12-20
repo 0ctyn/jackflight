@@ -17,7 +17,7 @@ object HyperOsHelper {
     }
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
-        val pm = context.getSystemService(PowerManager::class.java)
+        val pm = context.getSystemService(PowerManager::class.java) ?: return false
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
@@ -60,7 +60,7 @@ object HyperOsHelper {
                 data = Uri.parse("package:${context.packageName}")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(fallback)
+            runCatching { context.startActivity(fallback) }
         }
     }
 }

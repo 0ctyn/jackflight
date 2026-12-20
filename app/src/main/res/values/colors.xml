@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_canvas">#F4F6F9</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="border_subtle">#E2E6EC</color>
+    <color name="text_primary">#111827</color>
+    <color name="text_secondary">#5B6472</color>
+    <color name="accent">#0F62FE</color>
+    <color name="status_ok">#059669</color>
+    <color name="status_warn">#D97706</color>
+    <color name="status_error">#DC2626</color>
+    <color name="banner_warn_bg">#FFFBEB</color>
+    <color name="banner_warn_border">#FCD34D</color>
+    <color name="banner_warn_text">#92400E</color>
+</resources>

@@ -10,8 +10,9 @@ class AppPreferences(context: Context) {
      * before the user enters their lock screen PIN for the first time.
      */
     private val prefs: SharedPreferences = run {
-        val deviceContext = context.applicationContext.createDeviceProtectedStorageContext()
-        deviceContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val appCtx = context.applicationContext
+        val deviceCtx = appCtx.createDeviceProtectedStorageContext()
+        deviceCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     var automationEnabled: Boolean
@@ -45,16 +46,23 @@ class AppPreferences(context: Context) {
         set(value) { prefs.edit().putBoolean(KEY_SAVED_BT, value).commit() }
 
     var lastConnectedType: String
-        get() = prefs.getString(KEY_LAST_TYPE, "None") ?: "None"
+        get() = prefs.getString(KEY_LAST_TYPE, "Unplugged") ?: "Unplugged"
         set(value) { prefs.edit().putString(KEY_LAST_TYPE, value).commit() }
 
     var lastActionMessage: String
-        get() = prefs.getString(KEY_LAST_MSG, "Waiting for wired headphones") ?: ""
+        get() = prefs.getString(KEY_LAST_MSG, "Waiting for wired headphones") ?: "Waiting for wired headphones"
         set(value) { prefs.edit().putString(KEY_LAST_MSG, value).commit() }
 
-    var wasAppliedByApp: Boolean
-        get() = prefs.getBoolean(KEY_APPLIED_BY_APP, false)
-        set(value) { prefs.edit().putBoolean(KEY_APPLIED_BY_APP, value).commit() }
+    var lastActionTime: Long
+        get() = prefs.getLong(KEY_LAST_TIME, 0L)
+        set(value) { prefs.edit().putLong(KEY_LAST_TIME, value).commit() }
+
+    fun recordEvent(message: String) {
+        prefs.edit()
+            .putString(KEY_LAST_MSG, message)
+            .putLong(KEY_LAST_TIME, System.currentTimeMillis())
+            .commit()
+    }
 
     companion object {
         private const val PREFS_NAME = "jackflight_prefs"
@@ -66,6 +74,6 @@ class AppPreferences(context: Context) {
         private const val KEY_SAVED_BT = "saved_bluetooth_enabled"
         private const val KEY_LAST_TYPE = "last_headset_type"
         private const val KEY_LAST_MSG = "last_action_message"
-        private const val KEY_APPLIED_BY_APP = "applied_by_app"
+        private const val KEY_LAST_TIME = "last_action_time"
     }
 }

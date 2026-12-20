@@ -1,8 +1,8 @@
 package dev.jackflight.app.shizuku
 
+import android.os.Process
 import dev.jackflight.app.IRadioControlService
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -14,6 +14,16 @@ class RadioControlUserService : IRadioControlService.Stub() {
 
     override fun destroy() {
         exitProcess(0)
+    }
+
+    override fun getServiceInfo(): String {
+        val uid = Process.myUid()
+        val role = when (uid) {
+            0 -> "root"
+            2000 -> "shell"
+            else -> "uid"
+        }
+        return "$role (uid=$uid)"
     }
 
     override fun setAirplaneMode(enabled: Boolean): Boolean {
@@ -51,8 +61,7 @@ class RadioControlUserService : IRadioControlService.Stub() {
     }
 
     override fun isAirplaneModeOn(): Boolean {
-        val out = runShell("settings get global airplane_mode_on").output.trim()
-        return out == "1"
+        return runShell("settings get global airplane_mode_on").output.trim() == "1"
     }
 
     override fun isWifiOn(): Boolean {
@@ -61,44 +70,67 @@ class RadioControlUserService : IRadioControlService.Stub() {
     }
 
     override fun isBluetoothOn(): Boolean {
-        val out = runShell("settings get global bluetooth_on").output.trim()
-        return out == "1"
+        return runShell("settings get global bluetooth_on").output.trim() == "1"
     }
 
     override fun applySelfWhitelist(packageName: String): String {
         if (!PACKAGE_REGEX.matches(packageName)) {
             return "Rejected invalid package name"
         }
-        val commands = listOf(
-            "dumpsys deviceidle whitelist +$packageName",
-            "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow",
-            "cmd appops set $packageName START_FOREGROUND allow",
-            "cmd appops set $packageName 10008 allow", // Xiaomi MIUI/HyperOS OP_AUTO_START
-            "am set-inactive $packageName false",
-            "am set-standby-bucket $packageName active"
+        val checks = listOf(
+            "Doze whitelist" to "dumpsys deviceidle whitelist +$packageName",
+            "Run in background" to "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow",
+            "Start foreground" to "cmd appops set $packageName START_FOREGROUND allow",
+            "Xiaomi autostart (10008)" to "cmd appops set $packageName 10008 allow",
+            "Clear inactive" to "am set-inactive $packageName false",
+            "Active standby bucket" to "am set-standby-bucket $packageName active"
         )
-        val results = commands.map { cmd ->
+        return checks.joinToString("\n") { (label, cmd) ->
             val res = runShell(cmd)
-            "$cmd -> exit=${res.exitCode}"
+            val status = if (res.exitCode == 0) "OK" else "exit=${res.exitCode}"
+            "$status · $label"
         }
-        return results.joinToString("\n")
     }
 
     private data class ShellResult(val exitCode: Int, val output: String)
 
+    /**
+     * Reads stdout/stderr on a helper thread so waitFor(timeout) can NEVER deadlock
+     * when a command hangs.
+     */
     private fun runShell(command: String): ShellResult {
         return try {
             val process = ProcessBuilder("sh", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val output = reader.readText()
+
+            val buffer = ByteArrayOutputStream()
+            val readerThread = Thread {
+                try {
+                    process.inputStream.use { input ->
+                        val chunk = ByteArray(1024)
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read <= 0) break
+                            buffer.write(chunk, 0, read)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Process destroyed on timeout
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
             val finished = process.waitFor(6, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
+                readerThread.join(300)
                 ShellResult(-1, "Command timed out")
             } else {
-                ShellResult(process.exitValue(), output)
+                readerThread.join(500)
+                ShellResult(process.exitValue(), buffer.toString("UTF-8"))
             }
         } catch (t: Throwable) {
             ShellResult(-1, t.message ?: "Shell execution error")

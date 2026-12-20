@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.UserManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.work.OneTimeWorkRequestBuilder
@@ -49,17 +50,17 @@ class HeadsetMonitorService : Service() {
         notifyAndToast("Shizuku stopped", "Open Shizuku to resume automatic radio control.")
     }
 
-    /** Detects 3.5mm TRS/TRRS AND USB-C wired headsets / DAC adapters. */
+    /** Detects 3.5mm TRS/TRRS AND USB-C wired headsets / DAC adapters (ignores chargers). */
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
             if (addedDevices.any { it.isWiredHeadphoneSink() }) {
-                evaluateHeadsetState(trigger = "AudioDeviceCallback")
+                evaluateHeadsetState()
             }
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
             if (removedDevices.any { it.isWiredHeadphoneSink() }) {
-                evaluateHeadsetState(trigger = "AudioDeviceCallback")
+                evaluateHeadsetState()
             }
         }
     }
@@ -68,9 +69,7 @@ class HeadsetMonitorService : Service() {
     private val headsetPlugReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_HEADSET_PLUG) {
-                val plugged = intent.getIntExtra("state", 0) == 1
-                val name = intent.getStringExtra("name") ?: "3.5mm Wired Headset"
-                handleHeadsetTransition(plugged, name)
+                evaluateHeadsetState()
             }
         }
     }
@@ -90,11 +89,14 @@ class HeadsetMonitorService : Service() {
         audioManager = getSystemService(AudioManager::class.java)
         keyguardManager = getSystemService(KeyguardManager::class.java)
 
+        ShizukuController.init()
         NotificationHelper.createChannels(this)
         startAsForeground()
 
-        Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
-        Shizuku.addBinderDeadListener(shizukuDeadListener)
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+            Shizuku.addBinderDeadListener(shizukuDeadListener)
+        }
         ShizukuController.bindIfReady()
 
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
@@ -105,11 +107,11 @@ class HeadsetMonitorService : Service() {
         val unlockFilter = IntentFilter(Intent.ACTION_USER_PRESENT)
         ContextCompat.registerReceiver(this, unlockReceiver, unlockFilter, ContextCompat.RECEIVER_EXPORTED)
 
-        val userManager = getSystemService(android.os.UserManager::class.java)
-        if (userManager.isUserUnlocked) {
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager != null && userManager.isUserUnlocked && prefs.automationEnabled) {
             ServiceWatchdogWorker.schedule(this)
         }
-        evaluateHeadsetState(trigger = "ServiceStart", initialSync = true)
+        evaluateHeadsetState(initialSync = true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -131,7 +133,7 @@ class HeadsetMonitorService : Service() {
             ACTION_TOGGLE_ENABLED -> {
                 prefs.automationEnabled = !prefs.automationEnabled
                 val stateText = if (prefs.automationEnabled) "enabled" else "paused"
-                prefs.lastActionMessage = "Automation $stateText via Quick Settings"
+                prefs.recordEvent("Automation $stateText via Quick Settings")
                 notifyAndToast(
                     "JackFlight $stateText",
                     if (prefs.automationEnabled) {
@@ -149,8 +151,8 @@ class HeadsetMonitorService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Resist swipe-away task kills on HyperOS/MIUI
-        val userManager = getSystemService(android.os.UserManager::class.java)
-        if (userManager.isUserUnlocked) {
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager != null && userManager.isUserUnlocked && prefs.automationEnabled) {
             val restartWork = OneTimeWorkRequestBuilder<ServiceWatchdogWorker>()
                 .setInitialDelay(3, TimeUnit.SECONDS)
                 .build()
@@ -165,7 +167,7 @@ class HeadsetMonitorService : Service() {
         runCatching { unregisterReceiver(unlockReceiver) }
         runCatching { Shizuku.removeBinderReceivedListener(shizukuBinderListener) }
         runCatching { Shizuku.removeBinderDeadListener(shizukuDeadListener) }
-        ioExecutor.shutdown()
+        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -176,25 +178,27 @@ class HeadsetMonitorService : Service() {
             context = this,
             text = ongoingStatusText()
         )
+        // Use specialUse only to avoid Android 14/15 connectedDevice SecurityException
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NotificationHelper.ID_ONGOING,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         } else {
             startForeground(NotificationHelper.ID_ONGOING, notification)
         }
     }
 
-    private fun evaluateHeadsetState(trigger: String, initialSync: Boolean = false) {
+    private fun evaluateHeadsetState(initialSync: Boolean = false) {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         val wiredDevice = outputs.firstOrNull { it.isWiredHeadphoneSink() }
         val connected = wiredDevice != null
-        val label = wiredDevice?.describeWiredType() ?: "None"
+        val label = wiredDevice?.describeWiredType() ?: "Unplugged"
+
         if (initialSync && !connected) {
             lastPluggedState = false
+            prefs.lastConnectedType = "Unplugged"
             updateOngoingNotification()
             return
         }
@@ -204,7 +208,7 @@ class HeadsetMonitorService : Service() {
     private fun handleHeadsetTransition(connected: Boolean, deviceLabel: String) {
         if (lastPluggedState == connected) return
         lastPluggedState = connected
-        prefs.lastConnectedType = if (connected) deviceLabel else "None"
+        prefs.lastConnectedType = if (connected) deviceLabel else "Unplugged"
 
         if (!prefs.automationEnabled) {
             updateOngoingNotification()
@@ -222,9 +226,9 @@ class HeadsetMonitorService : Service() {
     private fun onHeadphonesPluggedIn(deviceLabel: String) {
         prefs.pendingRestoreOnUnlock = false
         ioExecutor.execute {
-            val shizuku = ShizukuController.getService()
+            val shizuku = ShizukuController.awaitService(5000L)
             if (shizuku == null) {
-                prefs.lastActionMessage = "Shizuku not ready when $deviceLabel plugged in"
+                prefs.recordEvent("Shizuku unavailable when $deviceLabel plugged in")
                 notifyAndToast(
                     "Shizuku disconnected",
                     "Detected $deviceLabel, but could not enable Airplane Mode."
@@ -234,20 +238,19 @@ class HeadsetMonitorService : Service() {
             }
 
             // Snapshot prior Wi-Fi / BT state in case user enables optional restore
-            prefs.savedWifiEnabled = shizuku.isWifiOn
-            prefs.savedBluetoothEnabled = shizuku.isBluetoothOn
+            prefs.savedWifiEnabled = runCatching { shizuku.isWifiOn }.getOrDefault(false)
+            prefs.savedBluetoothEnabled = runCatching { shizuku.isBluetoothOn }.getOrDefault(false)
 
-            val airplaneOk = shizuku.setAirplaneMode(true)
-            val wifiOffOk = shizuku.setWifiEnabled(false)
-            val btOffOk = shizuku.setBluetoothEnabled(false)
-            prefs.wasAppliedByApp = airplaneOk
+            val airplaneOk = runCatching { shizuku.setAirplaneMode(true) }.getOrDefault(false)
+            val wifiOffOk = runCatching { shizuku.setWifiEnabled(false) }.getOrDefault(false)
+            val btOffOk = runCatching { shizuku.setBluetoothEnabled(false) }.getOrDefault(false)
 
             val summary = buildString {
                 append(if (airplaneOk) "Airplane ON" else "Airplane failed")
                 append(if (wifiOffOk) " · Wi-Fi OFF" else " · Wi-Fi failed")
                 append(if (btOffOk) " · BT OFF" else " · BT failed")
             }
-            prefs.lastActionMessage = "$deviceLabel plugged in: $summary"
+            prefs.recordEvent("$deviceLabel plugged in: $summary")
             notifyAndToast("Flight mode enabled", "$deviceLabel connected — $summary.")
             updateOngoingNotification()
             JackFlightTileService.requestUpdate(this@HeadsetMonitorService)
@@ -258,7 +261,7 @@ class HeadsetMonitorService : Service() {
         val mustWaitForUnlock = prefs.requireFreshUnlock || keyguardManager.isKeyguardLocked
         if (mustWaitForUnlock) {
             prefs.pendingRestoreOnUnlock = true
-            prefs.lastActionMessage = "Headphones unplugged — waiting for unlock to exit Airplane Mode"
+            prefs.recordEvent("Headphones unplugged — waiting for unlock to exit Airplane Mode")
             notifyAndToast(
                 "Waiting for unlock",
                 "Headphones unplugged. Airplane Mode stays ON until you unlock again."
@@ -286,7 +289,7 @@ class HeadsetMonitorService : Service() {
     private fun restoreAfterUnlock() {
         prefs.pendingRestoreOnUnlock = false
         ioExecutor.execute {
-            val shizuku = ShizukuController.getService()
+            val shizuku = ShizukuController.awaitService(5000L)
             if (shizuku == null) {
                 prefs.pendingRestoreOnUnlock = true
                 notifyAndToast(
@@ -296,26 +299,25 @@ class HeadsetMonitorService : Service() {
                 return@execute
             }
 
-            val airplaneOffOk = shizuku.setAirplaneMode(false)
+            val airplaneOffOk = runCatching { shizuku.setAirplaneMode(false) }.getOrDefault(false)
             val extras = mutableListOf<String>()
             if (prefs.restoreRadiosOnUnlock) {
                 if (prefs.savedWifiEnabled) {
-                    shizuku.setWifiEnabled(true)
+                    runCatching { shizuku.setWifiEnabled(true) }
                     extras.add("Wi-Fi ON")
                 }
                 if (prefs.savedBluetoothEnabled) {
-                    shizuku.setBluetoothEnabled(true)
+                    runCatching { shizuku.setBluetoothEnabled(true) }
                     extras.add("BT ON")
                 }
             }
-            prefs.wasAppliedByApp = false
 
             val detail = if (extras.isEmpty()) {
                 "Airplane Mode turned OFF after unlock."
             } else {
                 "Airplane Mode OFF · ${extras.joinToString(" · ")}"
             }
-            prefs.lastActionMessage = detail
+            prefs.recordEvent(detail)
             notifyAndToast(
                 if (airplaneOffOk) "Airplane Mode disabled" else "Restore failed",
                 detail
@@ -327,8 +329,9 @@ class HeadsetMonitorService : Service() {
 
     private fun ongoingStatusText(): String = when {
         !prefs.automationEnabled -> "Paused · Tap Quick Settings tile to resume"
-        !ShizukuController.isShizukuRunning() -> "Shizuku stopped · waiting for binder"
-        prefs.pendingRestoreOnUnlock -> "Unplugged · waiting for device unlock"
+        !ShizukuController.isShizukuRunning() -> "Shizuku stopped · Open Shizuku to start"
+        !ShizukuController.hasPermission() -> "Permission needed · Open JackFlight"
+        prefs.pendingRestoreOnUnlock -> "Unplugged · Waiting for device unlock"
         lastPluggedState == true -> "Wired headset active · Airplane, Wi-Fi & BT enforced"
         else -> "Monitoring 3.5mm and USB-C headsets"
     }
@@ -351,7 +354,8 @@ class HeadsetMonitorService : Service() {
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_USB_HEADSET -> true
-            AudioDeviceInfo.TYPE_USB_DEVICE -> true // USB-C wired DAC / dongle
+            // USB-C audio DACs expose output channel counts; chargers/keyboards do not
+            AudioDeviceInfo.TYPE_USB_DEVICE -> channelCounts.isNotEmpty()
             else -> false
         }
     }
@@ -373,7 +377,9 @@ class HeadsetMonitorService : Service() {
             val intent = Intent(context, HeadsetMonitorService::class.java).apply {
                 this.action = action
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
     }
 }

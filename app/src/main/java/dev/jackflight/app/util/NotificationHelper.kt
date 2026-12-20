@@ -18,7 +18,7 @@ object NotificationHelper {
     private const val ID_EVENT = 2001
 
     fun createChannels(context: Context) {
-        val manager = context.getSystemService(NotificationManager::class.java)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
 
         val ongoing = NotificationChannel(
             CHANNEL_ONGOING,
@@ -49,7 +49,7 @@ object NotificationHelper {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val toggleIntent = PendingIntent.getService(
+        val toggleIntent = PendingIntent.getForegroundService(
             context,
             1,
             Intent(context, HeadsetMonitorService::class.java).apply {
@@ -91,7 +91,7 @@ object NotificationHelper {
     }
 
     fun notify(context: Context, id: Int, notification: Notification) {
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager.notify(id, notification)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching { manager.notify(id, notification) }
     }
 }
