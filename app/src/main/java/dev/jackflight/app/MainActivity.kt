@@ -205,12 +205,25 @@ class MainActivity : AppCompatActivity() {
         when (ShizukuController.getStatus(this)) {
             ShizukuController.Status.NOT_INSTALLED -> {
                 MaterialAlertDialogBuilder(this)
-                    .setTitle("Shizuku Not Installed")
-                    .setMessage("JackFlight needs Shizuku to toggle Airplane Mode, Wi-Fi, and Bluetooth without root. Install Shizuku, start it via Wireless Debugging, then return here.")
-                    .setPositiveButton("Download Shizuku") { _, _ ->
+                    .setTitle("Shizuku Service Not Detected")
+                    .setMessage("No running Shizuku binder was detected. If Shizuku (or a fork) is already installed, open it, make sure it shows 'Shizuku is running', then tap Retry — or grant JackFlight inside Shizuku → Authorized apps.")
+                    .setPositiveButton("Open Shizuku") { _, _ ->
+                        if (!ShizukuController.openShizukuApp(this)) {
+                            Toast.makeText(this, "Could not open automatically — launch Shizuku from your home screen.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    .setNeutralButton("Retry Now") { _, _ ->
+                        ShizukuController.init()
+                        if (ShizukuController.isShizukuRunning()) {
+                            ShizukuController.requestPermission()
+                        } else {
+                            Toast.makeText(this, "Still no running Shizuku binder detected.", Toast.LENGTH_SHORT).show()
+                        }
+                        refreshUi()
+                    }
+                    .setNegativeButton("Download") { _, _ ->
                         ShizukuController.openShizukuDownloadPage(this)
                     }
-                    .setNegativeButton("Cancel", null)
                     .show()
             }
 
@@ -294,10 +307,10 @@ class MainActivity : AppCompatActivity() {
             val status = ShizukuController.getStatus(this)
             when (status) {
                 ShizukuController.Status.NOT_INSTALLED -> {
-                    binding.txtShizukuTitle.text = "Shizuku not installed"
-                    binding.txtShizukuDetail.text = "Install Shizuku to control Airplane Mode, Wi-Fi, and Bluetooth without root."
-                    binding.dotShizuku.setBackgroundResource(R.drawable.dot_error)
-                    binding.btnShizukuAction.text = "Install Shizuku"
+                    binding.txtShizukuTitle.text = "Shizuku not running"
+                    binding.txtShizukuDetail.text = "No running Shizuku binder detected yet. Open Shizuku and ensure it says Running, then tap below to retry."
+                    binding.dotShizuku.setBackgroundResource(R.drawable.dot_warn)
+                    binding.btnShizukuAction.text = "Open or Retry Shizuku"
                 }
                 ShizukuController.Status.NOT_RUNNING -> {
                     binding.txtShizukuTitle.text = "Shizuku is stopped"

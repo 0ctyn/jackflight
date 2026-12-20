@@ -13,11 +13,18 @@
     <!-- Read current Wi-Fi / Bluetooth state (no INTERNET permission anywhere) -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
-    <!-- Required on Android 11+ to detect & launch Shizuku and Xiaomi/HyperOS settings -->
+    <!-- Required on Android 11+ / HyperOS to detect & launch Shizuku and Xiaomi settings -->
     <queries>
+        <package android:name="moe.shizuku.privileged.api" />
         <package android:name="moe.shizuku.manager" />
+        <package android:name="io.github.vvb2060.shizuku" />
         <package android:name="com.miui.securitycenter" />
         <package android:name="com.miui.powerkeeper" />
+        <provider android:authorities="moe.shizuku.privileged.api.shizuku" />
+        <provider android:authorities="moe.shizuku.manager.shizuku" />
+        <intent>
+            <action android:name="rikka.shizuku.intent.action.REQUEST_BINDER" />
+        </intent>
     </queries>
 
     <application

@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 object ShizukuController {
 
     const val REQUEST_CODE_SHIZUKU = 4102
-    const val SHIZUKU_PACKAGE = "moe.shizuku.manager"
+    const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 
     enum class Status {
         NOT_INSTALLED,
@@ -129,17 +129,40 @@ object ShizukuController {
         }
     }
 
-    fun isShizukuInstalled(context: Context): Boolean {
-        return try {
-            context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
-            true
-        } catch (_: Throwable) {
-            false
+    private val KNOWN_SHIZUKU_PACKAGES = listOf(
+        "moe.shizuku.privileged.api",
+        "moe.shizuku.manager",
+        "io.github.vvb2060.shizuku"
+    )
+
+    fun findShizukuPackage(context: Context): String? {
+        val pm = context.packageManager
+        for (pkg in KNOWN_SHIZUKU_PACKAGES) {
+            val found = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0)
+                }
+                true
+            }.getOrDefault(false)
+            if (found) return pkg
         }
+        // Fallback: look for any package declaring Shizuku's API_V23 permission
+        return runCatching {
+            val info = pm.getPermissionInfo("moe.shizuku.manager.permission.API_V23", 0)
+            info.packageName
+        }.getOrNull()
+    }
+
+    fun isShizukuInstalled(context: Context): Boolean {
+        return isShizukuRunning() || findShizukuPackage(context) != null
     }
 
     fun openShizukuApp(context: Context): Boolean {
-        val launch = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        val pkg = findShizukuPackage(context) ?: SHIZUKU_PACKAGE
+        val launch = context.packageManager.getLaunchIntentForPackage(pkg)
         if (launch != null) {
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(launch)
@@ -180,21 +203,30 @@ object ShizukuController {
         false
     }
 
+    /**
+     * Always checks Shizuku.pingBinder() FIRST so Shizuku forks, Sui, or HyperOS
+     * package-visibility quirks NEVER trigger a false "not installed" lockout.
+     */
     fun getStatus(context: Context): Status {
-        if (!isShizukuInstalled(context)) return Status.NOT_INSTALLED
-        if (!isShizukuRunning()) return Status.NOT_RUNNING
-        return try {
-            if (Shizuku.isPreV11()) {
-                Status.PRE_V11
-            } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                if (isConnected()) Status.CONNECTED else Status.CONNECTING
-            } else if (Shizuku.shouldShowRequestPermissionRationale()) {
-                Status.PERMISSION_DENIED
-            } else {
+        if (isShizukuRunning()) {
+            return try {
+                if (Shizuku.isPreV11()) {
+                    Status.PRE_V11
+                } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                    if (isConnected()) Status.CONNECTED else Status.CONNECTING
+                } else if (Shizuku.shouldShowRequestPermissionRationale()) {
+                    Status.PERMISSION_DENIED
+                } else {
+                    Status.PERMISSION_NEEDED
+                }
+            } catch (_: Throwable) {
                 Status.PERMISSION_NEEDED
             }
-        } catch (_: Throwable) {
+        }
+        return if (findShizukuPackage(context) != null) {
             Status.NOT_RUNNING
+        } else {
+            Status.NOT_INSTALLED
         }
     }
 
