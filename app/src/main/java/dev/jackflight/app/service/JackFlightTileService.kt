@@ -8,7 +8,6 @@ import android.service.quicksettings.TileService
 import android.widget.Toast
 import dev.jackflight.app.data.AppPreferences
 import dev.jackflight.app.shizuku.ShizukuController
-import dev.jackflight.app.util.NotificationHelper
 
 class JackFlightTileService : TileService() {
 
@@ -23,15 +22,8 @@ class JackFlightTileService : TileService() {
         val nextEnabled = !prefs.automationEnabled
         prefs.automationEnabled = nextEnabled
 
-        val label = if (nextEnabled) "JackFlight enabled" else "JackFlight paused"
-        val message = if (nextEnabled) {
-            "Wired headset Airplane Mode trigger is active."
-        } else {
-            "Headphone triggers are disabled until turned back on."
-        }
-
-        prefs.recordEvent("$label (Quick Settings tile)")
-        NotificationHelper.showEventNotification(this, label, message)
+        val label = if (nextEnabled) "JackFlight armed" else "JackFlight paused"
+        prefs.recordEvent("$label (Quick Settings)")
         Toast.makeText(applicationContext, label, Toast.LENGTH_SHORT).show()
 
         HeadsetMonitorService.start(this, HeadsetMonitorService.ACTION_REFRESH)
@@ -53,7 +45,7 @@ class JackFlightTileService : TileService() {
             tile.subtitle = when {
                 !shizukuReady -> "Shizuku off"
                 !prefs.automationEnabled -> "Paused"
-                prefs.pendingRestoreOnUnlock -> "Unlock pending"
+                prefs.pendingRestoreOnUnlock && prefs.airplaneSetByApp -> "Unlock pending"
                 else -> "Armed"
             }
         }

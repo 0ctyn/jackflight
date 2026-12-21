@@ -17,7 +17,7 @@ class JackFlightApp : Application() {
         val prefs = AppPreferences(this)
         // WorkManager uses credential-encrypted storage, so only schedule once unlocked
         if (userManager != null && userManager.isUserUnlocked && prefs.automationEnabled) {
-            ServiceWatchdogWorker.schedule(this)
+            runCatching { ServiceWatchdogWorker.schedule(this) }
         }
     }
 }

@@ -39,15 +39,17 @@ class HeadsetMonitorService : Service() {
     private var lastPluggedState: Boolean? = null
 
     private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
-        ShizukuController.bindIfReady()
+        if (ShizukuController.hasPermission()) {
+            prefs.disconnectNotified = false
+        }
         updateOngoingNotification()
         JackFlightTileService.requestUpdate(this)
     }
 
     private val shizukuDeadListener = Shizuku.OnBinderDeadListener {
+        notifyDisconnectedOnce("Shizuku stopped. Reopen Shizuku to resume automatic radio control.")
         updateOngoingNotification()
         JackFlightTileService.requestUpdate(this)
-        notifyAndToast("Shizuku stopped", "Open Shizuku to resume automatic radio control.")
     }
 
     /** Detects 3.5mm TRS/TRRS AND USB-C wired headsets / DAC adapters (ignores chargers). */
@@ -97,7 +99,6 @@ class HeadsetMonitorService : Service() {
             Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
             Shizuku.addBinderDeadListener(shizukuDeadListener)
         }
-        ShizukuController.bindIfReady()
 
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
 
@@ -109,39 +110,29 @@ class HeadsetMonitorService : Service() {
 
         val userManager = getSystemService(UserManager::class.java)
         if (userManager != null && userManager.isUserUnlocked && prefs.automationEnabled) {
-            ServiceWatchdogWorker.schedule(this)
+            runCatching { ServiceWatchdogWorker.schedule(this) }
         }
+        // Record initial state silently so startup never triggers spurious plug/unplug alerts
         evaluateHeadsetState(initialSync = true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_BOOT_AUTOSTART -> {
-                ShizukuController.bindIfReady()
-                notifyAndToast(
-                    "JackFlight autostarted",
-                    "Wired headset monitor is running after device reboot."
-                )
+                // Silent autostart: never spam popups on boot
+                prefs.recordEvent("Autostarted silently on boot")
                 updateOngoingNotification()
                 JackFlightTileService.requestUpdate(this)
             }
             ACTION_REFRESH -> {
-                ShizukuController.bindIfReady()
                 updateOngoingNotification()
                 JackFlightTileService.requestUpdate(this)
             }
             ACTION_TOGGLE_ENABLED -> {
                 prefs.automationEnabled = !prefs.automationEnabled
-                val stateText = if (prefs.automationEnabled) "enabled" else "paused"
-                prefs.recordEvent("Automation $stateText via Quick Settings")
-                notifyAndToast(
-                    "JackFlight $stateText",
-                    if (prefs.automationEnabled) {
-                        "Monitoring wired headphones for Airplane Mode."
-                    } else {
-                        "Headphone triggers are paused until re-enabled."
-                    }
-                )
+                val label = if (prefs.automationEnabled) "JackFlight armed" else "JackFlight paused"
+                prefs.recordEvent(label)
+                showShortToast(label)
                 updateOngoingNotification()
                 JackFlightTileService.requestUpdate(this)
             }
@@ -150,13 +141,12 @@ class HeadsetMonitorService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Resist swipe-away task kills on HyperOS/MIUI
         val userManager = getSystemService(UserManager::class.java)
         if (userManager != null && userManager.isUserUnlocked && prefs.automationEnabled) {
             val restartWork = OneTimeWorkRequestBuilder<ServiceWatchdogWorker>()
                 .setInitialDelay(3, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(this).enqueue(restartWork)
+            runCatching { WorkManager.getInstance(this).enqueue(restartWork) }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -178,7 +168,6 @@ class HeadsetMonitorService : Service() {
             context = this,
             text = ongoingStatusText()
         )
-        // Use specialUse only to avoid Android 14/15 connectedDevice SecurityException
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NotificationHelper.ID_ONGOING,
@@ -196,9 +185,9 @@ class HeadsetMonitorService : Service() {
         val connected = wiredDevice != null
         val label = wiredDevice?.describeWiredType() ?: "Unplugged"
 
-        if (initialSync && !connected) {
-            lastPluggedState = false
-            prefs.lastConnectedType = "Unplugged"
+        if (initialSync) {
+            lastPluggedState = connected
+            prefs.lastConnectedType = label
             updateOngoingNotification()
             return
         }
@@ -226,46 +215,61 @@ class HeadsetMonitorService : Service() {
     private fun onHeadphonesPluggedIn(deviceLabel: String) {
         prefs.pendingRestoreOnUnlock = false
         ioExecutor.execute {
-            val shizuku = ShizukuController.awaitService(5000L)
-            if (shizuku == null) {
-                prefs.recordEvent("Shizuku unavailable when $deviceLabel plugged in")
-                notifyAndToast(
-                    "Shizuku disconnected",
-                    "Detected $deviceLabel, but could not enable Airplane Mode."
-                )
+            if (!ShizukuController.isShizukuRunning() || !ShizukuController.hasPermission()) {
+                prefs.airplaneSetByApp = false
+                notifyDisconnectedOnce("Shizuku disconnected — automatic Airplane Mode paused.")
+                updateOngoingNotification()
+                JackFlightTileService.requestUpdate(this@HeadsetMonitorService)
+                return@execute
+            }
+
+            // Snapshot prior Wi-Fi / BT state in case optional restore is enabled
+            prefs.savedWifiEnabled = ShizukuController.isWifiOn()
+            prefs.savedBluetoothEnabled = ShizukuController.isBluetoothOn()
+
+            val airplaneOk = ShizukuController.setAirplaneMode(true)
+            val wifiOffOk = ShizukuController.setWifiEnabled(false)
+            val btOffOk = ShizukuController.setBluetoothEnabled(false)
+
+            if (!airplaneOk && !ShizukuController.isShizukuRunning()) {
+                prefs.airplaneSetByApp = false
+                notifyDisconnectedOnce("Shizuku stopped while enabling Airplane Mode.")
                 updateOngoingNotification()
                 return@execute
             }
 
-            // Snapshot prior Wi-Fi / BT state in case user enables optional restore
-            prefs.savedWifiEnabled = runCatching { shizuku.isWifiOn }.getOrDefault(false)
-            prefs.savedBluetoothEnabled = runCatching { shizuku.isBluetoothOn }.getOrDefault(false)
-
-            val airplaneOk = runCatching { shizuku.setAirplaneMode(true) }.getOrDefault(false)
-            val wifiOffOk = runCatching { shizuku.setWifiEnabled(false) }.getOrDefault(false)
-            val btOffOk = runCatching { shizuku.setBluetoothEnabled(false) }.getOrDefault(false)
+            prefs.disconnectNotified = false
+            prefs.airplaneSetByApp = airplaneOk
 
             val summary = buildString {
                 append(if (airplaneOk) "Airplane ON" else "Airplane failed")
                 append(if (wifiOffOk) " · Wi-Fi OFF" else " · Wi-Fi failed")
                 append(if (btOffOk) " · BT OFF" else " · BT failed")
             }
-            prefs.recordEvent("$deviceLabel plugged in: $summary")
-            notifyAndToast("Flight mode enabled", "$deviceLabel connected — $summary.")
+            prefs.recordEvent("$deviceLabel: $summary")
+            notifyStateChange("Flight mode enabled", "$deviceLabel — $summary")
             updateOngoingNotification()
             JackFlightTileService.requestUpdate(this@HeadsetMonitorService)
         }
     }
 
     private fun onHeadphonesUnplugged() {
+        // CRITICAL: Never touch radios or show any alert if JackFlight didn't turn Airplane Mode on
+        if (!prefs.airplaneSetByApp) {
+            updateOngoingNotification()
+            return
+        }
+
         val mustWaitForUnlock = prefs.requireFreshUnlock || keyguardManager.isKeyguardLocked
         if (mustWaitForUnlock) {
             prefs.pendingRestoreOnUnlock = true
-            prefs.recordEvent("Headphones unplugged — waiting for unlock to exit Airplane Mode")
-            notifyAndToast(
-                "Waiting for unlock",
-                "Headphones unplugged. Airplane Mode stays ON until you unlock again."
-            )
+            prefs.recordEvent("Unplugged — waiting for unlock to exit Airplane Mode")
+            if (ShizukuController.isShizukuRunning() && ShizukuController.hasPermission()) {
+                notifyStateChange(
+                    "Waiting for unlock",
+                    "Airplane Mode stays on until you unlock again."
+                )
+            }
             updateOngoingNotification()
             JackFlightTileService.requestUpdate(this)
         } else {
@@ -274,7 +278,7 @@ class HeadsetMonitorService : Service() {
     }
 
     private fun handleDeviceUnlocked() {
-        if (!prefs.automationEnabled || !prefs.pendingRestoreOnUnlock) return
+        if (!prefs.automationEnabled || !prefs.pendingRestoreOnUnlock || !prefs.airplaneSetByApp) return
         val stillConnected = audioManager
             .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .any { it.isWiredHeadphoneSink() }
@@ -287,39 +291,43 @@ class HeadsetMonitorService : Service() {
     }
 
     private fun restoreAfterUnlock() {
-        prefs.pendingRestoreOnUnlock = false
+        if (!prefs.airplaneSetByApp) {
+            prefs.pendingRestoreOnUnlock = false
+            return
+        }
         ioExecutor.execute {
-            val shizuku = ShizukuController.awaitService(5000L)
-            if (shizuku == null) {
-                prefs.pendingRestoreOnUnlock = true
-                notifyAndToast(
-                    "Shizuku unavailable",
-                    "Unlocked, but Shizuku is disconnected. Airplane Mode remains ON."
-                )
+            if (!ShizukuController.isShizukuRunning() || !ShizukuController.hasPermission()) {
+                // Keep pending flag so unlock works after Shizuku returns, but notify AT MOST ONCE
+                notifyDisconnectedOnce("Shizuku disconnected — Airplane Mode left on.")
+                updateOngoingNotification()
                 return@execute
             }
 
-            val airplaneOffOk = runCatching { shizuku.setAirplaneMode(false) }.getOrDefault(false)
+            val airplaneOffOk = ShizukuController.setAirplaneMode(false)
             val extras = mutableListOf<String>()
             if (prefs.restoreRadiosOnUnlock) {
-                if (prefs.savedWifiEnabled) {
-                    runCatching { shizuku.setWifiEnabled(true) }
+                if (prefs.savedWifiEnabled && ShizukuController.setWifiEnabled(true)) {
                     extras.add("Wi-Fi ON")
                 }
-                if (prefs.savedBluetoothEnabled) {
-                    runCatching { shizuku.setBluetoothEnabled(true) }
+                if (prefs.savedBluetoothEnabled && ShizukuController.setBluetoothEnabled(true)) {
                     extras.add("BT ON")
                 }
             }
 
+            prefs.disconnectNotified = false
+            if (airplaneOffOk) {
+                prefs.pendingRestoreOnUnlock = false
+                prefs.airplaneSetByApp = false
+            }
+
             val detail = if (extras.isEmpty()) {
-                "Airplane Mode turned OFF after unlock."
+                "Airplane Mode turned off after unlock."
             } else {
-                "Airplane Mode OFF · ${extras.joinToString(" · ")}"
+                "Airplane Mode off · ${extras.joinToString(" · ")}"
             }
             prefs.recordEvent(detail)
-            notifyAndToast(
-                if (airplaneOffOk) "Airplane Mode disabled" else "Restore failed",
+            notifyStateChange(
+                if (airplaneOffOk) "Airplane Mode disabled" else "Could not exit Airplane Mode",
                 detail
             )
             updateOngoingNotification()
@@ -327,25 +335,40 @@ class HeadsetMonitorService : Service() {
         }
     }
 
+    /**
+     * Posts a quiet disconnect notice EXACTLY ONCE, then silences all future
+     * disconnect alerts until Shizuku successfully reconnects/executes.
+     */
+    private fun notifyDisconnectedOnce(message: String) {
+        prefs.recordEvent(message)
+        if (prefs.disconnectNotified) return
+        prefs.disconnectNotified = true
+        NotificationHelper.showQuietAlert(this, "Shizuku disconnected", message)
+    }
+
+    private fun notifyStateChange(title: String, body: String) {
+        NotificationHelper.showQuietAlert(this, title, body)
+        showShortToast("$title: $body")
+    }
+
+    private fun showShortToast(text: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun ongoingStatusText(): String = when {
-        !prefs.automationEnabled -> "Paused · Tap Quick Settings tile to resume"
-        !ShizukuController.isShizukuRunning() -> "Shizuku stopped · Open Shizuku to start"
-        !ShizukuController.hasPermission() -> "Permission needed · Open JackFlight"
-        prefs.pendingRestoreOnUnlock -> "Unplugged · Waiting for device unlock"
-        lastPluggedState == true -> "Wired headset active · Airplane, Wi-Fi & BT enforced"
-        else -> "Monitoring 3.5mm and USB-C headsets"
+        !prefs.automationEnabled -> "Paused"
+        !ShizukuController.isShizukuRunning() -> "Shizuku disconnected"
+        !ShizukuController.hasPermission() -> "Shizuku permission needed"
+        prefs.pendingRestoreOnUnlock && prefs.airplaneSetByApp -> "Waiting for unlock"
+        prefs.airplaneSetByApp -> "Headset active · Airplane Mode on"
+        else -> "Monitoring wired headphones"
     }
 
     private fun updateOngoingNotification() {
         val notification = NotificationHelper.buildOngoingNotification(this, ongoingStatusText())
         NotificationHelper.notify(this, NotificationHelper.ID_ONGOING, notification)
-    }
-
-    private fun notifyAndToast(title: String, body: String) {
-        NotificationHelper.showEventNotification(this, title, body)
-        mainHandler.post {
-            Toast.makeText(applicationContext, "$title: $body", Toast.LENGTH_LONG).show()
-        }
     }
 
     private fun AudioDeviceInfo.isWiredHeadphoneSink(): Boolean {
@@ -354,7 +377,6 @@ class HeadsetMonitorService : Service() {
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_USB_HEADSET -> true
-            // USB-C audio DACs expose output channel counts; chargers/keyboards do not
             AudioDeviceInfo.TYPE_USB_DEVICE -> channelCounts.isNotEmpty()
             else -> false
         }

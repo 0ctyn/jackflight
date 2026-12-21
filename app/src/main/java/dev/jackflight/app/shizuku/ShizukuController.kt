@@ -6,10 +6,13 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import dev.jackflight.app.BuildConfig
 import dev.jackflight.app.IRadioControlService
 import rikka.shizuku.Shizuku
+import java.io.ByteArrayOutputStream
+import java.lang.reflect.Method
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -19,28 +22,39 @@ object ShizukuController {
     const val REQUEST_CODE_SHIZUKU = 4102
     const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 
+    private val KNOWN_SHIZUKU_PACKAGES = listOf(
+        "moe.shizuku.privileged.api",
+        "moe.shizuku.manager",
+        "io.github.vvb2060.shizuku"
+    )
+
+    private val PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+
     enum class Status {
         NOT_INSTALLED,
         NOT_RUNNING,
         PRE_V11,
         PERMISSION_NEEDED,
         PERMISSION_DENIED,
-        CONNECTING,
-        CONNECTED
+        READY
     }
+
+    data class ShellResult(
+        val exitCode: Int,
+        val output: String,
+        val engine: String
+    )
 
     data class RadioSnapshot(
         val airplaneOn: Boolean,
         val wifiOn: Boolean,
         val bluetoothOn: Boolean,
-        val serviceInfo: String
+        val serviceInfo: String,
+        val engine: String
     )
 
     @Volatile
     private var initialized = false
-
-    @Volatile
-    private var binderAlive = false
 
     @Volatile
     private var remoteService: IRadioControlService? = null
@@ -57,9 +71,29 @@ object ShizukuController {
         private set
 
     @Volatile
+    var activeEngine: String = "Direct shell"
+        private set
+
+    @Volatile
     private var bindLatch: CountDownLatch = CountDownLatch(0)
 
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    /**
+     * Direct privileged shell via Shizuku.newProcess (private in shizuku-api 13.1.5).
+     * Runs directly inside the already-running Shizuku server (uid=2000 or uid=0)
+     * and avoids Android 16 / HyperOS 3 UserService LoadedApk crashes.
+     */
+    private val newProcessMethod: Method? by lazy {
+        runCatching {
+            Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+        }.getOrNull()
+    }
 
     private val userServiceArgs = Shizuku.UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, RadioControlUserService::class.java.name)
@@ -70,16 +104,11 @@ object ShizukuController {
         .version(BuildConfig.VERSION_CODE)
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        binderAlive = true
         lastError = null
-        if (hasPermission()) {
-            bindIfReady()
-        }
         notifyListeners()
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        binderAlive = false
         remoteService = null
         bindingInProgress = false
         serviceInfoText = null
@@ -96,11 +125,12 @@ object ShizukuController {
                 null
             }
             remoteService = iface
-            lastError = if (iface == null) "Received dead UserService binder" else null
-            serviceInfoText = try {
-                iface?.serviceInfo
-            } catch (_: Throwable) {
-                null
+            if (iface != null) {
+                activeEngine = "UserService"
+                serviceInfoText = runCatching { iface.serviceInfo }.getOrNull()
+                lastError = null
+            } else {
+                lastError = "Received dead UserService binder"
             }
             bindLatch.countDown()
             notifyListeners()
@@ -109,7 +139,6 @@ object ShizukuController {
         override fun onServiceDisconnected(name: ComponentName?) {
             bindingInProgress = false
             remoteService = null
-            serviceInfoText = null
             bindLatch.countDown()
             notifyListeners()
         }
@@ -129,17 +158,11 @@ object ShizukuController {
         }
     }
 
-    private val KNOWN_SHIZUKU_PACKAGES = listOf(
-        "moe.shizuku.privileged.api",
-        "moe.shizuku.manager",
-        "io.github.vvb2060.shizuku"
-    )
-
     fun findShizukuPackage(context: Context): String? {
         val pm = context.packageManager
         for (pkg in KNOWN_SHIZUKU_PACKAGES) {
             val found = runCatching {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
                 } else {
                     @Suppress("DEPRECATION")
@@ -149,15 +172,9 @@ object ShizukuController {
             }.getOrDefault(false)
             if (found) return pkg
         }
-        // Fallback: look for any package declaring Shizuku's API_V23 permission
         return runCatching {
-            val info = pm.getPermissionInfo("moe.shizuku.manager.permission.API_V23", 0)
-            info.packageName
+            pm.getPermissionInfo("moe.shizuku.manager.permission.API_V23", 0).packageName
         }.getOrNull()
-    }
-
-    fun isShizukuInstalled(context: Context): Boolean {
-        return isShizukuRunning() || findShizukuPackage(context) != null
     }
 
     fun openShizukuApp(context: Context): Boolean {
@@ -165,7 +182,7 @@ object ShizukuController {
         val launch = context.packageManager.getLaunchIntentForPackage(pkg)
         if (launch != null) {
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(launch)
+            runCatching { context.startActivity(launch) }
             return true
         }
         return false
@@ -174,7 +191,7 @@ object ShizukuController {
     fun openShizukuDownloadPage(context: Context) {
         val intent = Intent(
             Intent.ACTION_VIEW,
-            Uri.parse("https://shizuku.rikka.app/download/")
+            Uri.parse("https://github.com/RikkaApps/Shizuku/releases")
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -182,12 +199,30 @@ object ShizukuController {
     }
 
     fun isShizukuRunning(): Boolean = try {
-        val alive = Shizuku.pingBinder()
-        binderAlive = alive
-        alive
+        Shizuku.pingBinder()
     } catch (_: Throwable) {
-        binderAlive = false
         false
+    }
+
+    fun getShizukuVersionSafe(): String = try {
+        if (isShizukuRunning()) "v${Shizuku.getVersion()}" else "n/a"
+    } catch (_: Throwable) {
+        "n/a"
+    }
+
+    fun getShizukuUidSafe(): String = try {
+        if (isShizukuRunning()) {
+            val uid = Shizuku.getUid()
+            when (uid) {
+                0 -> "root (0)"
+                2000 -> "shell (2000)"
+                else -> "uid=$uid"
+            }
+        } else {
+            "offline"
+        }
+    } catch (_: Throwable) {
+        "unknown"
     }
 
     fun hasPermission(): Boolean = try {
@@ -197,15 +232,15 @@ object ShizukuController {
         false
     }
 
-    fun isConnected(): Boolean = try {
+    fun isUserServiceConnected(): Boolean = try {
         remoteService?.asBinder()?.pingBinder() == true
     } catch (_: Throwable) {
         false
     }
 
     /**
-     * Always checks Shizuku.pingBinder() FIRST so Shizuku forks, Sui, or HyperOS
-     * package-visibility quirks NEVER trigger a false "not installed" lockout.
+     * Checks live Shizuku.pingBinder() FIRST so F-Droid/IzzyOnDroid builds, forks,
+     * and HyperOS 3 package-visibility quirks NEVER trigger a false "not installed" lockout.
      */
     fun getStatus(context: Context): Status {
         if (isShizukuRunning()) {
@@ -213,7 +248,7 @@ object ShizukuController {
                 if (Shizuku.isPreV11()) {
                     Status.PRE_V11
                 } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    if (isConnected()) Status.CONNECTED else Status.CONNECTING
+                    Status.READY
                 } else if (Shizuku.shouldShowRequestPermissionRationale()) {
                     Status.PERMISSION_DENIED
                 } else {
@@ -232,7 +267,7 @@ object ShizukuController {
 
     fun requestPermission(): Boolean {
         if (!isShizukuRunning()) {
-            lastError = "Shizuku service is not running"
+            lastError = "Shizuku binder is not running"
             return false
         }
         return try {
@@ -240,7 +275,7 @@ object ShizukuController {
                 lastError = "Shizuku version is too old (v11+ required)"
                 false
             } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                bindIfReady(forceRebind = true)
+                lastError = null
                 true
             } else {
                 Shizuku.requestPermission(REQUEST_CODE_SHIZUKU)
@@ -253,51 +288,204 @@ object ShizukuController {
         }
     }
 
+    /**
+     * Primary engine: execute directly inside Shizuku's running server process.
+     * Avoids UserService spawn timeouts on Android 16 / HyperOS 3.
+     */
+    private fun runDirectShell(command: String): ShellResult? {
+        if (!isShizukuRunning() || !hasPermission()) return null
+        val method = newProcessMethod ?: return null
+        return try {
+            val process = method.invoke(
+                null,
+                arrayOf("sh", "-c", command),
+                null,
+                null
+            ) as? Process ?: return null
+
+            val stdout = ByteArrayOutputStream()
+            val stderr = ByteArrayOutputStream()
+
+            val outThread = Thread {
+                runCatching {
+                    process.inputStream.use { input ->
+                        val buf = ByteArray(1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            stdout.write(buf, 0, n)
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val errThread = Thread {
+                runCatching {
+                    process.errorStream.use { input ->
+                        val buf = ByteArray(1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            stderr.write(buf, 0, n)
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val finished = process.waitFor(6, TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { process.destroy() }
+                outThread.join(250)
+                errThread.join(250)
+                return ShellResult(-1, "Command timed out", "Direct shell")
+            }
+
+            outThread.join(400)
+            errThread.join(400)
+            val combined = buildString {
+                append(stdout.toString("UTF-8"))
+                val err = stderr.toString("UTF-8")
+                if (err.isNotBlank()) {
+                    if (isNotEmpty()) append("\n")
+                    append(err)
+                }
+            }.trim()
+
+            activeEngine = "Direct shell"
+            lastError = null
+            ShellResult(process.exitValue(), combined, "Direct shell")
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            lastError = "Direct shell error: ${cause.message ?: cause.javaClass.simpleName}"
+            null
+        }
+    }
+
     @Synchronized
-    fun bindIfReady(forceRebind: Boolean = false) {
+    private fun bindUserServiceIfNeeded() {
         if (!isShizukuRunning() || !hasPermission()) return
-        if (!forceRebind && isConnected()) return
-        if (bindingInProgress && !forceRebind) return
+        if (isUserServiceConnected()) return
+        if (bindingInProgress) return
 
         bindingInProgress = true
         bindLatch = CountDownLatch(1)
         try {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
-            lastError = null
         } catch (t: Throwable) {
             bindingInProgress = false
-            lastError = t.message ?: "bindUserService failed"
+            lastError = "UserService bind failed: ${t.message}"
             bindLatch.countDown()
         }
-        notifyListeners()
     }
 
-    /**
-     * Call ONLY on a background thread. Triggers bindUserService() if needed
-     * and waits up to [timeoutMs] for onServiceConnected() to deliver the binder.
-     */
-    fun awaitService(timeoutMs: Long = 5000L): IRadioControlService? {
-        if (isConnected()) return remoteService
+    fun awaitUserService(timeoutMs: Long = 5000L): IRadioControlService? {
+        if (isUserServiceConnected()) return remoteService
         if (!isShizukuRunning() || !hasPermission()) return null
-
-        bindIfReady()
+        bindUserServiceIfNeeded()
         try {
             bindLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        return if (isConnected()) remoteService else null
+        return if (isUserServiceConnected()) remoteService else null
     }
 
+    fun setAirplaneMode(enabled: Boolean): Boolean {
+        val primary = if (enabled) "cmd connectivity airplane-mode enable" else "cmd connectivity airplane-mode disable"
+        val direct = runDirectShell(primary)
+        if (direct != null) {
+            if (direct.exitCode == 0) return true
+            val flag = if (enabled) "1" else "0"
+            val boolVal = if (enabled) "true" else "false"
+            val fallback = runDirectShell(
+                "settings put global airplane_mode_on $flag && " +
+                    "am broadcast -a android.intent.action.AIRPLANE_MODE --ez state $boolVal"
+            )
+            return fallback?.exitCode == 0
+        }
+        val svc = awaitUserService() ?: return false
+        return runCatching { svc.setAirplaneMode(enabled) }.getOrDefault(false)
+    }
+
+    fun setWifiEnabled(enabled: Boolean): Boolean {
+        val state = if (enabled) "enabled" else "disabled"
+        val direct = runDirectShell("cmd wifi set-wifi-enabled $state")
+        if (direct != null) {
+            if (direct.exitCode == 0) return true
+            val svcState = if (enabled) "enable" else "disable"
+            return runDirectShell("svc wifi $svcState")?.exitCode == 0
+        }
+        val svc = awaitUserService() ?: return false
+        return runCatching { svc.setWifiEnabled(enabled) }.getOrDefault(false)
+    }
+
+    fun setBluetoothEnabled(enabled: Boolean): Boolean {
+        val action = if (enabled) "enable" else "disable"
+        val direct = runDirectShell("cmd bluetooth_manager $action")
+        if (direct != null) {
+            if (direct.exitCode == 0) return true
+            return runDirectShell("svc bluetooth $action")?.exitCode == 0
+        }
+        val svc = awaitUserService() ?: return false
+        return runCatching { svc.setBluetoothEnabled(enabled) }.getOrDefault(false)
+    }
+
+    fun isAirplaneModeOn(): Boolean {
+        val direct = runDirectShell("settings get global airplane_mode_on")
+        if (direct != null) return direct.output.trim() == "1"
+        val svc = awaitUserService(2500L) ?: return false
+        return runCatching { svc.isAirplaneModeOn }.getOrDefault(false)
+    }
+
+    fun isWifiOn(): Boolean {
+        val direct = runDirectShell("settings get global wifi_on")
+        if (direct != null) {
+            val v = direct.output.trim()
+            return v == "1" || v == "2"
+        }
+        val svc = awaitUserService(2500L) ?: return false
+        return runCatching { svc.isWifiOn }.getOrDefault(false)
+    }
+
+    fun isBluetoothOn(): Boolean {
+        val direct = runDirectShell("settings get global bluetooth_on")
+        if (direct != null) return direct.output.trim() == "1"
+        val svc = awaitUserService(2500L) ?: return false
+        return runCatching { svc.isBluetoothOn }.getOrDefault(false)
+    }
+
+    /** Call ONLY on a background thread. Verifies live shell access and reads radio states. */
     fun readSnapshot(): RadioSnapshot? {
-        val svc = awaitService(4000L) ?: return null
+        if (!isShizukuRunning() || !hasPermission()) {
+            lastError = if (!isShizukuRunning()) "Shizuku binder offline" else "Shizuku permission not granted"
+            return null
+        }
+
+        val idProbe = runDirectShell("id")
+        if (idProbe != null && idProbe.exitCode == 0) {
+            val info = idProbe.output.lineSequence().firstOrNull()?.take(48)?.ifBlank { getShizukuUidSafe() }
+                ?: getShizukuUidSafe()
+            serviceInfoText = info
+            return RadioSnapshot(
+                airplaneOn = isAirplaneModeOn(),
+                wifiOn = isWifiOn(),
+                bluetoothOn = isBluetoothOn(),
+                serviceInfo = info,
+                engine = "Direct shell"
+            )
+        }
+
+        val svc = awaitUserService(5000L) ?: return null
         return try {
+            val info = svc.serviceInfo
+            serviceInfoText = info
             RadioSnapshot(
                 airplaneOn = svc.isAirplaneModeOn,
                 wifiOn = svc.isWifiOn,
                 bluetoothOn = svc.isBluetoothOn,
-                serviceInfo = svc.serviceInfo
-            ).also { serviceInfoText = it.serviceInfo }
+                serviceInfo = info,
+                engine = "UserService"
+            )
         } catch (t: Throwable) {
             lastError = t.message
             null
@@ -305,13 +493,64 @@ object ShizukuController {
     }
 
     fun applySelfWhitelist(context: Context): String {
-        val svc = awaitService(5000L)
-            ?: return "Could not connect to Shizuku UserService. Open Shizuku and ensure it is running and authorized."
-        return try {
-            svc.applySelfWhitelist(context.packageName)
-        } catch (t: Throwable) {
-            "Failed: ${t.message}"
+        val pkg = context.packageName
+        if (!PACKAGE_REGEX.matches(pkg)) return "Rejected invalid package name"
+        if (!isShizukuRunning() || !hasPermission()) {
+            return "Connect Shizuku first, then try again."
         }
+
+        val checks = listOf(
+            "Doze whitelist" to "dumpsys deviceidle whitelist +$pkg",
+            "Run in background" to "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+            "Start foreground" to "cmd appops set $pkg START_FOREGROUND allow",
+            "Xiaomi autostart (10008)" to "cmd appops set $pkg 10008 allow",
+            "Clear inactive" to "am set-inactive $pkg false",
+            "Active standby bucket" to "am set-standby-bucket $pkg active"
+        )
+
+        val directProbe = runDirectShell("true")
+        if (directProbe != null && directProbe.exitCode == 0) {
+            return checks.joinToString("\n") { (label, cmd) ->
+                val res = runDirectShell(cmd)
+                val status = if (res?.exitCode == 0) "OK" else "exit=${res?.exitCode ?: -1}"
+                "$status · $label"
+            }
+        }
+
+        val svc = awaitUserService(5000L)
+            ?: return "Could not run shell commands via Shizuku. Update Shizuku to v13.6.0+ from GitHub and retry."
+        return runCatching { svc.applySelfWhitelist(pkg) }
+            .getOrElse { "Failed: ${it.message}" }
+    }
+
+    fun buildDiagnosticsSummary(context: Context): String {
+        val binder = if (isShizukuRunning()) "alive" else "offline"
+        val perm = if (hasPermission()) "granted" else "missing"
+        val pkg = findShizukuPackage(context) ?: "not-found"
+        val ver = getShizukuVersionSafe()
+        val err = lastError?.take(60)
+        return buildString {
+            append("Binder: $binder · Perm: $perm · $activeEngine · $ver")
+            if (binder == "offline") append(" · Pkg: $pkg")
+            if (!err.isNullOrBlank()) append("\nLast error: $err")
+        }
+    }
+
+    fun buildDiagnosticsReport(context: Context): String {
+        return buildString {
+            appendLine("JackFlight Diagnostics")
+            appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("Shizuku package: ${findShizukuPackage(context) ?: "not found"}")
+            appendLine("Binder alive: ${isShizukuRunning()}")
+            appendLine("Permission granted: ${hasPermission()}")
+            appendLine("Shizuku API version: ${getShizukuVersionSafe()}")
+            appendLine("Shizuku UID: ${getShizukuUidSafe()}")
+            appendLine("Active engine: $activeEngine")
+            appendLine("Direct newProcess available: ${newProcessMethod != null}")
+            appendLine("UserService connected: ${isUserServiceConnected()}")
+            appendLine("Last error: ${lastError ?: "none"}")
+        }.trim()
     }
 
     fun addListener(listener: () -> Unit) {

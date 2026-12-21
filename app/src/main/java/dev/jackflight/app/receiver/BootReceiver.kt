@@ -22,11 +22,6 @@ class BootReceiver : BroadcastReceiver() {
         if (!prefs.automationEnabled) return
 
         val isDirectBoot = action == Intent.ACTION_LOCKED_BOOT_COMPLETED
-        prefs.recordEvent(
-            if (isDirectBoot) "Autostarted on boot (Direct Boot)"
-            else "Autostarted after $action"
-        )
-
         HeadsetMonitorService.start(context, HeadsetMonitorService.ACTION_BOOT_AUTOSTART)
 
         if (!isDirectBoot) {

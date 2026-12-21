@@ -7,8 +7,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
- * Bound by Shizuku inside uid=2000 (ADB shell) or uid=0 (root).
- * Executes Android connectivity commands without requiring device root.
+ * Fallback Shizuku UserService (uid=2000 shell or uid=0 root).
+ * Used automatically only if ShizukuController's direct remote shell is unavailable.
  */
 class RadioControlUserService : IRadioControlService.Stub() {
 
@@ -32,31 +32,26 @@ class RadioControlUserService : IRadioControlService.Stub() {
         } else {
             "cmd connectivity airplane-mode disable"
         }
-        val first = runShell(primary)
-        if (first.exitCode == 0) return true
+        if (runShell(primary).exitCode == 0) return true
 
-        // Fallback for older MIUI / Android builds
         val flag = if (enabled) "1" else "0"
         val boolVal = if (enabled) "true" else "false"
-        val fallback = runShell(
+        return runShell(
             "settings put global airplane_mode_on $flag && " +
                 "am broadcast -a android.intent.action.AIRPLANE_MODE --ez state $boolVal"
-        )
-        return fallback.exitCode == 0
+        ).exitCode == 0
     }
 
     override fun setWifiEnabled(enabled: Boolean): Boolean {
         val state = if (enabled) "enabled" else "disabled"
-        val first = runShell("cmd wifi set-wifi-enabled $state")
-        if (first.exitCode == 0) return true
+        if (runShell("cmd wifi set-wifi-enabled $state").exitCode == 0) return true
         val svcState = if (enabled) "enable" else "disable"
         return runShell("svc wifi $svcState").exitCode == 0
     }
 
     override fun setBluetoothEnabled(enabled: Boolean): Boolean {
         val action = if (enabled) "enable" else "disable"
-        val first = runShell("cmd bluetooth_manager $action")
-        if (first.exitCode == 0) return true
+        if (runShell("cmd bluetooth_manager $action").exitCode == 0) return true
         return runShell("svc bluetooth $action").exitCode == 0
     }
 
@@ -94,16 +89,11 @@ class RadioControlUserService : IRadioControlService.Stub() {
 
     private data class ShellResult(val exitCode: Int, val output: String)
 
-    /**
-     * Reads stdout/stderr on a helper thread so waitFor(timeout) can NEVER deadlock
-     * when a command hangs.
-     */
     private fun runShell(command: String): ShellResult {
         return try {
             val process = ProcessBuilder("sh", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-
             val buffer = ByteArrayOutputStream()
             val readerThread = Thread {
                 try {
@@ -125,7 +115,7 @@ class RadioControlUserService : IRadioControlService.Stub() {
 
             val finished = process.waitFor(6, TimeUnit.SECONDS)
             if (!finished) {
-                process.destroyForcibly()
+                runCatching { process.destroy() }
                 readerThread.join(300)
                 ShellResult(-1, "Command timed out")
             } else {

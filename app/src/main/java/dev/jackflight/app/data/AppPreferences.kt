@@ -32,10 +32,26 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_RESTORE_RADIOS, false)
         set(value) { prefs.edit().putBoolean(KEY_RESTORE_RADIOS, value).commit() }
 
+    /**
+     * True ONLY when JackFlight itself turned Airplane Mode ON for the current headset session.
+     * Prevents unplug/unlock events from doing anything or spamming errors when automation didn't run.
+     */
+    var airplaneSetByApp: Boolean
+        get() = prefs.getBoolean(KEY_AIRPLANE_BY_APP, false)
+        set(value) { prefs.edit().putBoolean(KEY_AIRPLANE_BY_APP, value).commit() }
+
     /** Persisted flag indicating headphones were unplugged and we are waiting for unlock. */
     var pendingRestoreOnUnlock: Boolean
         get() = prefs.getBoolean(KEY_PENDING_RESTORE, false)
         set(value) { prefs.edit().putBoolean(KEY_PENDING_RESTORE, value).commit() }
+
+    /**
+     * Ensures JackFlight notifies about a Shizuku disconnect ONCE and then stays
+     * completely silent until Shizuku successfully executes/reconnects again.
+     */
+    var disconnectNotified: Boolean
+        get() = prefs.getBoolean(KEY_DISCONNECT_NOTIFIED, false)
+        set(value) { prefs.edit().putBoolean(KEY_DISCONNECT_NOTIFIED, value).commit() }
 
     var savedWifiEnabled: Boolean
         get() = prefs.getBoolean(KEY_SAVED_WIFI, false)
@@ -69,7 +85,9 @@ class AppPreferences(context: Context) {
         private const val KEY_ENABLED = "automation_enabled"
         private const val KEY_REQUIRE_FRESH_UNLOCK = "require_fresh_unlock"
         private const val KEY_RESTORE_RADIOS = "restore_radios_on_unlock"
+        private const val KEY_AIRPLANE_BY_APP = "airplane_set_by_app"
         private const val KEY_PENDING_RESTORE = "pending_restore_on_unlock"
+        private const val KEY_DISCONNECT_NOTIFIED = "disconnect_notified"
         private const val KEY_SAVED_WIFI = "saved_wifi_enabled"
         private const val KEY_SAVED_BT = "saved_bluetooth_enabled"
         private const val KEY_LAST_TYPE = "last_headset_type"

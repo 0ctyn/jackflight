@@ -12,29 +12,41 @@ import dev.jackflight.app.R
 import dev.jackflight.app.service.HeadsetMonitorService
 
 object NotificationHelper {
-    const val CHANNEL_ONGOING = "jackflight_ongoing"
-    const val CHANNEL_EVENTS = "jackflight_events"
+    private const val LEGACY_CHANNEL_ONGOING = "jackflight_ongoing"
+    private const val LEGACY_CHANNEL_EVENTS = "jackflight_events"
+
+    const val CHANNEL_ONGOING = "jackflight_ongoing_v2"
+    const val CHANNEL_EVENTS = "jackflight_events_v2"
     const val ID_ONGOING = 1001
     private const val ID_EVENT = 2001
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
 
+        // Delete old noisy channels so Android applies the new quiet importance levels immediately
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_ONGOING) }
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_EVENTS) }
+
         val ongoing = NotificationChannel(
             CHANNEL_ONGOING,
-            "Background Headset Monitor",
-            NotificationManager.IMPORTANCE_LOW
+            "Headset Monitor (Silent)",
+            NotificationManager.IMPORTANCE_MIN
         ).apply {
-            description = "Keeps JackFlight running reliably on Xiaomi HyperOS"
+            description = "Minimized background monitor so HyperOS keeps JackFlight alive"
+            setSound(null, null)
+            enableVibration(false)
             setShowBadge(false)
         }
 
         val events = NotificationChannel(
             CHANNEL_EVENTS,
-            "Airplane Mode State Changes",
-            NotificationManager.IMPORTANCE_HIGH
+            "State Changes (Quiet)",
+            NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Alerts when wired headphones trigger Airplane Mode or unlock restores it"
+            description = "Quiet alerts when Airplane Mode changes or Shizuku disconnects once"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
         }
 
         manager.createNotificationChannel(ongoing)
@@ -60,16 +72,17 @@ object NotificationHelper {
 
         return NotificationCompat.Builder(context, CHANNEL_ONGOING)
             .setSmallIcon(R.drawable.ic_qs_tile)
-            .setContentTitle("JackFlight Active")
+            .setContentTitle("JackFlight")
             .setContentText(text)
             .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(openIntent)
             .addAction(R.drawable.ic_qs_tile, "Toggle", toggleIntent)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 
-    fun showEventNotification(context: Context, title: String, message: String) {
+    fun showQuietAlert(context: Context, title: String, message: String) {
         val openIntent = PendingIntent.getActivity(
             context,
             2,
@@ -83,7 +96,8 @@ object NotificationHelper {
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(openIntent)
             .build()
 
