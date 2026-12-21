@@ -16,6 +16,8 @@ import java.lang.reflect.Method
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 object ShizukuController {
 
@@ -332,16 +334,48 @@ object ShizukuController {
                 }
             }.apply { isDaemon = true; start() }
 
-            val finished = process.waitFor(6, TimeUnit.SECONDS)
+            // Close stdin so shell commands never stall waiting for input
+            runCatching { process.outputStream.close() }
+
+            // ShizukuRemoteProcess inherits Process.waitFor(timeout, unit), which polls
+            // exitValue() over Binder and crashes on Android 16 / HyperOS 3 with
+            // "process hasn't exited". Calling zero-arg waitFor() blocks directly inside
+            // the Shizuku server and returns the exit code without polling exitValue().
+            val exitCodeRef = AtomicInteger(Int.MIN_VALUE)
+            val waitErrorRef = AtomicReference<Throwable?>(null)
+            val waitLatch = CountDownLatch(1)
+
+            val waitThread = Thread {
+                try {
+                    exitCodeRef.set(process.waitFor())
+                } catch (t: Throwable) {
+                    waitErrorRef.set(t)
+                } finally {
+                    waitLatch.countDown()
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            val finished = waitLatch.await(6, TimeUnit.SECONDS)
             if (!finished) {
                 runCatching { process.destroy() }
+                waitThread.join(200)
                 outThread.join(250)
                 errThread.join(250)
+                lastError = "Direct shell error: command timed out"
                 return ShellResult(-1, "Command timed out", "Direct shell")
             }
 
-            outThread.join(400)
-            errThread.join(400)
+            val waitErr = waitErrorRef.get()
+            if (waitErr != null) {
+                runCatching { process.destroy() }
+                throw waitErr
+            }
+
+            outThread.join(500)
+            errThread.join(500)
             val combined = buildString {
                 append(stdout.toString("UTF-8"))
                 val err = stderr.toString("UTF-8")
@@ -351,9 +385,12 @@ object ShizukuController {
                 }
             }.trim()
 
+            val exitCode = exitCodeRef.get()
             activeEngine = "Direct shell"
-            lastError = null
-            ShellResult(process.exitValue(), combined, "Direct shell")
+            if (exitCode == 0) {
+                lastError = null
+            }
+            ShellResult(exitCode, combined, "Direct shell")
         } catch (t: Throwable) {
             val cause = t.cause ?: t
             lastError = "Direct shell error: ${cause.message ?: cause.javaClass.simpleName}"
